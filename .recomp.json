@@ -1,0 +1,22 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Super Mario Kart",
+  "system": "SNES",
+  "type": "recomp",
+  "project": "Super Mario Kart Recomp",
+  "status": "playable",
+  "targets": [
+    "Windows",
+    "Linux"
+  ],
+  "toolchain": "snesrecomp",
+  "original": {
+    "region": "USA"
+  },
+  "maintainers": [
+    {
+      "name": "Zaxaerith",
+      "link": "https://github.com/Zaxaerith"
+    }
+  ]
+}
