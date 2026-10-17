@@ -23,10 +23,14 @@ out/
 # Tool caches, logs and diagnostics
 *.log
 .snesrecomp-cache.json
+tier2_*.json
 __pycache__/
 *.py[cod]
 artifacts/
 .cache/
+rom.cfg
+SuperMarioKartRecomp-windows-x64-*/
+SuperMarioKartRecomp-windows-x64-*.zip
 
 # IDE and OS metadata
 .vscode/

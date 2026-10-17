@@ -24,12 +24,14 @@ This follows the established architecture of modern static recompilation project
 
 ## Current Status & Features
 
+- [x] **Native recomp-ui Launcher**: Integrated graphical launcher with Game, Controls, Video, and Audio tabs, responsive UI, and persistent configuration.
 - [x] **Fully Playable**: Tested and verified end-to-end across Grand Prix cups and Battle mode.
 - [x] **Native 60 FPS**: Exact 60.0988 Hz hardware pacing using sub-millisecond precision accumulators.
 - [x] **Mode 7 Split-Screen Graphics**: Full resolution Mode 7 rendering with hardware raster interrupt at scanline 112 (upper 3D cockpit perspective, lower 2D aerial course map).
 - [x] **DSP-1 Mathematical Coprocessor**: Integrated HLE for high-performance track projection and coordinate transformations.
-- [x] **Controller Support**: Full plug-and-play support for Xbox, PlayStation, Switch Pro, and standard USB/Bluetooth gamepads via SDL2 GameController.
-- [x] **Independent 2-Player Controls**: Complete simultaneous keyboard mapping (WASD + Arrow Keys for P1, Numpad for P2) and multi-gamepad routing.
+- [x] **Controller Support & Hotplugging**: Full plug-and-play support for Xbox, PlayStation, Switch Pro, and standard USB/Bluetooth gamepads via SDL2 GameController.
+- [x] **Independent 2-Player Controls**: Complete simultaneous keyboard mapping (WASD + Arrow Keys for P1, Numpad for P2), multi-gamepad routing, independent deadzones, and `keybinds.ini` persistence.
+- [x] **Strict ROM Verification**: Automatic SHA-256 and CRC32 identity verification with support for both raw headerless (`.sfc`) and 512-byte headered (`.smc`) ROMs.
 - [x] **Ultra-Low Latency Audio**: Dedicated background audio pull callback at 44.1 kHz with APU mutex synchronization.
 
 ---
@@ -43,10 +45,25 @@ This follows the established architecture of modern static recompilation project
 * **Game**: Super Mario Kart (USA)
 * **File Name**: `Super Mario Kart (USA).sfc`
 * **File Size**: `524,288` bytes (Headerless `.sfc`) or `524,800` bytes (512-byte headered `.smc`)
-* **SHA256**: `2ada8919688087be60a6a48cace8f877add60c45d2e5d09e2442faa55be62a49`
-* **CRC32**: `C7880A64`
+* **SHA-256**: `2ada8919688087be60a6a48cace8f877add60c45d2e5d09e2442faa55be62a49`
+* **CRC32**: `CD80DB86` (Standard IEEE 802.3; legacy documentation occasionally referenced `C7880A64`, both are accepted)
 
-Simply place your ROM file in the same directory as the executable (or in the project root) as `Super Mario Kart (USA).sfc`.
+Place your ROM in the game root folder or use the launcher's **Browse** button. Both `.sfc` and copier-headered `.smc` files are automatically verified.
+
+---
+
+## Graphical Launcher & Options
+
+Double-clicking `SuperMarioKartRecomp.exe` presents the native configuration launcher:
+
+* **Game Tab**: ROM status indicator, game details, and the **Play** button.
+* **Controls Tab**: Independent input device selection (Keyboard or specific Gamepad) for Player 1 and Player 2, deadzone calibration, and keyboard mapping hints.
+* **Video Tab**:
+  * **Aspect Ratio**: `4:3 (CRT TV)`, `8:7 (Square Pixels)`, or `1:1 (Square Frame)`.
+  * **Window Scale**: 1x through 6x resolution multiplier.
+  * **Display**: Fullscreen toggle and bilinear filtering option.
+* **Audio Tab**: Master volume slider and sound output toggling.
+* **Skip Launcher**: Check this box to boot directly into the game on future launches. You can always reopen the launcher with the `--launcher` command-line switch.
 
 ---
 
@@ -102,8 +119,8 @@ cd build
 cmake .. -G "Ninja" -DCMAKE_BUILD_TYPE=Release
 ninja smk_play
 
-# Run the game (make sure Super Mario Kart (USA).sfc is in the directory)
-./smk_play.exe
+# Run the game (with native launcher GUI)
+./SuperMarioKartRecomp.exe
 ```
 
 Or simply run the automated build script:
@@ -123,7 +140,7 @@ cmake .. -G "Ninja" -DCMAKE_BUILD_TYPE=Release
 ninja smk_play
 
 # Run
-./smk_play
+./SuperMarioKartRecomp
 ```
 
 ---
@@ -132,13 +149,18 @@ ninja smk_play
 
 ```
 SuperMarioKartRecomp/
-├── CMakeLists.txt              # Unified CMake build configuration
-├── README.md                   # Project documentation & guide
+├── CMakeLists.txt              # Unified CMake build configuration with recomp-ui
+├── README.md                   # Project documentation & guide (English)
+├── README.zh-CN.md             # Project documentation & guide (Chinese)
 ├── LICENSE                     # PolyForm Noncommercial License 1.0.0
+├── config.ini                  # General, video, audio & controller configuration
+├── keybinds.ini                # Player 1 & Player 2 independent keyboard bindings
+├── rom_identity.txt            # Verified ROM identification manifest
 ├── build.ps1 / build.sh        # Quick build helpers
 ├── config/                     # Recompiler function symbols & configuration
+├── recomp-ui/                  # Native graphical launcher submodule
 ├── src/
-│   ├── desktop.c               # Interactive SDL2 desktop runner (window, audio, input)
+│   ├── desktop.c               # Interactive SDL2 desktop runner & launcher lifecycle
 │   ├── game_rtl.c              # Game runtime bridge (PPU rendering & scanline sync)
 │   ├── headless.c             # Diagnostic headless benchmark runner
 │   └── game/                   # Recompiled native C source code (by function)
@@ -155,6 +177,8 @@ SuperMarioKartRecomp/
 │       ├── unresolved_stubs.c         # Unresolved stubs fallback handler
 │       └── program_manifest.json      # Complete recompiler code manifest
 ├── snesrecomp/                 # SNESRecomp core LLE execution framework
+├── tests/
+│   └── launcher_contract.c     # Launcher verification and contract tests
 └── tools/                      # Validation, regression and profiling scripts
 ```
 

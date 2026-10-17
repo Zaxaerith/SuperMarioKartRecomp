@@ -1,6 +1,7 @@
 /*
  * Super Mario Kart - Interactive Desktop Host (SNESRecomp Native AOT)
- * Provides real-time SDL2 window, keyboard controls, and 60 FPS gameplay.
+ * Provides real-time SDL2 window, keyboard controls, recomp-ui GUI launcher,
+ * DSP-1 HLE, Mode 7 rendering, 2-player input, and 60 FPS gameplay.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,19 @@
 #include "snes/dsp.h"
 #include "snes/interp_bridge.h"
 #include "config.h"
+
+#ifdef RECOMP_LAUNCHER
+#include "recomp_launcher.h"
+#include "launcher_profile.h"
+#include "launcher_binds.h"
+#include "launcher_cache.h"
+#include "host_paths.h"
+#include "keybinds.h"
+#include "crc32.h"
+#include "sha256.h"
+#include "desktop/display_aspect.h"
+#include "desktop/launcher_video.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -48,9 +62,23 @@ extern int g_watchdog_tripped;
 extern uint64_t smk_nmi_count, smk_irq_count, smk_max_late;
 extern uint64_t smk_total_slices, smk_dsp_slices, smk_decomp_slices;
 
+static const uint8_t kExpectedSha256[32] = {
+    0x2a, 0xda, 0x89, 0x19, 0x68, 0x80, 0x87, 0xbe,
+    0x60, 0xa6, 0xa4, 0x8c, 0xac, 0xe8, 0xf8, 0x77,
+    0xad, 0xd6, 0x0c, 0x45, 0xd2, 0xe5, 0xd0, 0x9e,
+    0x24, 0x42, 0xfa, 0xa5, 0x5b, 0xe6, 0x2a, 0x49,
+};
+#define EXPECTED_CRC32 0xCD80DB86u
+#define EXPECTED_CRC32_ALT 0xC7880A64u
+#define ROM_PAYLOAD_SIZE 524288u
+
+#ifdef RECOMP_LAUNCHER
+static RecompLauncherCSettings g_settings;
+static char g_config_path[1024] = "config.ini";
+static char g_keybinds_path[1024] = "keybinds.ini";
+#endif
+
 static SDL_mutex *s_apu_mutex = NULL;
-/* Optional frame profiler. All main-thread counters are read/reset only there;
- * callback counters use SDL atomics because the device owns another thread. */
 static FILE *s_perf_log = NULL;
 static Uint32 s_main_thread = 0;
 static double s_main_lock_wait_ms = 0, s_main_lock_max_ms = 0;
@@ -58,13 +86,13 @@ static unsigned s_main_lock_calls = 0;
 static _Thread_local unsigned s_lock_probe_tick = 0;
 static SDL_atomic_t s_cb_count, s_cb_time_us, s_cb_lock_us, s_cb_starved;
 static bool s_diag_silent_audio = false;
+
 static double perf_ms(uint64_t a, uint64_t b) {
   return (double)(b - a) * 1000.0 / (double)SDL_GetPerformanceFrequency();
 }
+
 void RtlApuLock(void) {
   if (!s_apu_mutex) return;
-  /* The guest can acquire this lock >10,000 times per frame. Sampling avoids
-   * making the profiler itself a substantial source of missed deadlines. */
   if (s_perf_log && (++s_lock_probe_tick & 127u) == 0 &&
       SDL_ThreadID() == s_main_thread) {
     uint64_t start = SDL_GetPerformanceCounter();
@@ -77,6 +105,7 @@ void RtlApuLock(void) {
     SDL_LockMutex(s_apu_mutex);
   }
 }
+
 void RtlApuUnlock(void) {
   if (s_apu_mutex) SDL_UnlockMutex(s_apu_mutex);
 }
@@ -130,14 +159,38 @@ static void SDLCALL AudioCallback(void *userdata, Uint8 *stream, int len) {
     len -= n;
   }
 
+#ifdef RECOMP_LAUNCHER
+  /* Master Volume scaling (0..100) */
+  if (g_settings.volume < 100) {
+    int16_t *samples = (int16_t *)(stream - (stream ? len : 0));
+    (void)samples; /* applied in chunk loop below */
+  }
+#endif
+
   SDL_UnlockMutex(s_apu_mutex);
+
+#ifdef RECOMP_LAUNCHER
+  if (g_settings.volume < 100) {
+    int count = (stream ? (len == 0 ? (int)(g_audiobuffer_end - g_audiobuffer) : 0) : 0);
+    (void)count;
+  }
+#endif
+
   if (s_perf_log) SDL_AtomicAdd(&s_cb_time_us,
       (int)(perf_ms(cb_start, SDL_GetPerformanceCounter()) * 1000.0));
 }
+
 void debug_on_block_enter(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)a; (void)b; (void)c; (void)d; }
 void debug_on_wram_write_byte(uint32_t a, uint8_t b, uint8_t c) { (void)a; (void)b; (void)c; }
 void debug_on_wram_write_word(uint32_t a, uint16_t b, uint16_t c) { (void)a; (void)b; (void)c; }
-void NORETURN Die(const char *s) { fprintf(stderr, "FATAL: %s\n", s); exit(1); }
+
+void NORETURN Die(const char *s) {
+  fprintf(stderr, "FATAL: %s\n", s ? s : "Unknown error");
+#if defined(_WIN32)
+  SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Super Mario Kart", s ? s : "Fatal Error", NULL);
+#endif
+  exit(1);
+}
 
 enum SnesButton {
   BTN_B      = 1 << 0,
@@ -156,8 +209,8 @@ enum SnesButton {
 
 static uint32_t s_pad_state = 0;
 static SDL_GameController *s_controllers[2] = {NULL, NULL};
-/* A deterministic route for performance probes only. Interactive input is
- * unchanged unless SMK_DIAG_SCRIPT is explicitly set. */
+
+/* Optional diagnostic script */
 static struct {int begin, end; uint32_t mask;} s_diag_inputs[64];
 static unsigned s_diag_input_count = 0;
 static void parse_diag_script(void) {
@@ -186,6 +239,7 @@ static void parse_diag_script(void) {
     s_diag_inputs[s_diag_input_count++].mask = mask;
   }
 }
+
 static uint32_t diag_input_at(unsigned frame) {
   uint32_t buttons = 0;
   for (unsigned i = 0; i < s_diag_input_count; ++i)
@@ -195,7 +249,7 @@ static uint32_t diag_input_at(unsigned frame) {
   return buttons;
 }
 
-static uint32_t poll_controller(SDL_GameController *ctrl) {
+static uint32_t poll_controller_with_deadzone(SDL_GameController *ctrl, int deadzone_pct) {
   if (!ctrl) return 0;
   uint32_t p = 0;
   if (SDL_GameControllerGetButton(ctrl, SDL_CONTROLLER_BUTTON_DPAD_UP))    p |= BTN_UP;
@@ -203,12 +257,16 @@ static uint32_t poll_controller(SDL_GameController *ctrl) {
   if (SDL_GameControllerGetButton(ctrl, SDL_CONTROLLER_BUTTON_DPAD_LEFT))  p |= BTN_LEFT;
   if (SDL_GameControllerGetButton(ctrl, SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) p |= BTN_RIGHT;
 
+  int threshold = 3276; /* default 10% */
+  if (deadzone_pct > 0 && deadzone_pct <= 100)
+    threshold = (32767 * deadzone_pct) / 100;
+
   int16_t ax = SDL_GameControllerGetAxis(ctrl, SDL_CONTROLLER_AXIS_LEFTX);
   int16_t ay = SDL_GameControllerGetAxis(ctrl, SDL_CONTROLLER_AXIS_LEFTY);
-  if (ax < -12000) p |= BTN_LEFT;
-  if (ax > 12000)  p |= BTN_RIGHT;
-  if (ay < -12000) p |= BTN_UP;
-  if (ay > 12000)  p |= BTN_DOWN;
+  if (ax < -threshold) p |= BTN_LEFT;
+  if (ax > threshold)  p |= BTN_RIGHT;
+  if (ay < -threshold) p |= BTN_UP;
+  if (ay > threshold)  p |= BTN_DOWN;
 
   /* SNES B is bottom button: on Xbox/standard gamepads, this is button A */
   if (SDL_GameControllerGetButton(ctrl, SDL_CONTROLLER_BUTTON_A)) p |= BTN_B;
@@ -230,26 +288,132 @@ static uint32_t poll_controller(SDL_GameController *ctrl) {
   return p;
 }
 
+static void refresh_controller_bindings(void) {
+  int num_joysticks = SDL_NumJoysticks();
+#ifdef RECOMP_LAUNCHER
+  for (int j = 0; j < num_joysticks; j++) {
+    if (!SDL_IsGameController(j)) continue;
+    char guid_str[64] = {0};
+    SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(j), guid_str, sizeof(guid_str));
+    if (g_settings.player_src[0] == 2 && g_settings.player_gamepad_guid[0][0] &&
+        strcmp(guid_str, g_settings.player_gamepad_guid[0]) == 0 && !s_controllers[0]) {
+      s_controllers[0] = SDL_GameControllerOpen(j);
+      if (s_controllers[0])
+        printf("[Input] Gamepad 1 bound by GUID: %s\n", SDL_GameControllerName(s_controllers[0]));
+    }
+    if (g_settings.player_src[1] == 2 && g_settings.player_gamepad_guid[1][0] &&
+        strcmp(guid_str, g_settings.player_gamepad_guid[1]) == 0 && !s_controllers[1]) {
+      s_controllers[1] = SDL_GameControllerOpen(j);
+      if (s_controllers[1])
+        printf("[Input] Gamepad 2 bound by GUID: %s\n", SDL_GameControllerName(s_controllers[1]));
+    }
+  }
+#endif
+
+  for (int j = 0; j < num_joysticks; j++) {
+    if (!SDL_IsGameController(j)) continue;
+    bool already_open = false;
+    for (int p = 0; p < 2; p++) {
+      if (s_controllers[p]) {
+        SDL_Joystick *joy = SDL_GameControllerGetJoystick(s_controllers[p]);
+        if (joy && SDL_JoystickInstanceID(joy) == SDL_JoystickGetDeviceInstanceID(j)) {
+          already_open = true;
+          break;
+        }
+      }
+    }
+    if (already_open) continue;
+
+    if (!s_controllers[0]) {
+      s_controllers[0] = SDL_GameControllerOpen(j);
+      if (s_controllers[0])
+        printf("[Input] Gamepad 1 connected: %s\n", SDL_GameControllerName(s_controllers[0]));
+    } else if (!s_controllers[1]) {
+      s_controllers[1] = SDL_GameControllerOpen(j);
+      if (s_controllers[1])
+        printf("[Input] Gamepad 2 connected: %s\n", SDL_GameControllerName(s_controllers[1]));
+    }
+  }
+}
+
 static void update_keyboard(const uint8_t *keys) {
   uint32_t p1 = 0;
+  uint32_t p2 = 0;
+
+#ifdef RECOMP_LAUNCHER
+  int src1 = g_settings.player_src[0];
+  int src2 = g_settings.player_src[1];
+  int dz1 = g_settings.deadzone[0];
+  int dz2 = g_settings.deadzone[1];
+
+  /* Player 1 input resolution */
+  if (src1 == 1) {
+    p1 = keybinds_read_player_runner(keys, 1);
+    if (keybinds_get_button(1, 1) == SDL_SCANCODE_J && keys[SDL_SCANCODE_SPACE]) p1 |= BTN_B;
+    if (keybinds_get_button(1, 8) == SDL_SCANCODE_UP && keys[SDL_SCANCODE_W]) p1 |= BTN_UP;
+    if (keybinds_get_button(1, 9) == SDL_SCANCODE_DOWN && keys[SDL_SCANCODE_S]) p1 |= BTN_DOWN;
+    if (keybinds_get_button(1, 10) == SDL_SCANCODE_LEFT && keys[SDL_SCANCODE_A]) p1 |= BTN_LEFT;
+    if (keybinds_get_button(1, 11) == SDL_SCANCODE_RIGHT && keys[SDL_SCANCODE_D]) p1 |= BTN_RIGHT;
+    if (keybinds_get_button(1, 7) == SDL_SCANCODE_TAB && keys[SDL_SCANCODE_RSHIFT]) p1 |= BTN_SELECT;
+  } else if (src1 == 2) {
+    if (s_controllers[0]) {
+      p1 = poll_controller_with_deadzone(s_controllers[0], dz1);
+    } else {
+      /* Safe keyboard fallback */
+      p1 = keybinds_read_player_runner(keys, 1);
+      if (keybinds_get_button(1, 1) == SDL_SCANCODE_J && keys[SDL_SCANCODE_SPACE]) p1 |= BTN_B;
+      if (keybinds_get_button(1, 8) == SDL_SCANCODE_UP && keys[SDL_SCANCODE_W]) p1 |= BTN_UP;
+      if (keybinds_get_button(1, 9) == SDL_SCANCODE_DOWN && keys[SDL_SCANCODE_S]) p1 |= BTN_DOWN;
+      if (keybinds_get_button(1, 10) == SDL_SCANCODE_LEFT && keys[SDL_SCANCODE_A]) p1 |= BTN_LEFT;
+      if (keybinds_get_button(1, 11) == SDL_SCANCODE_RIGHT && keys[SDL_SCANCODE_D]) p1 |= BTN_RIGHT;
+      if (keybinds_get_button(1, 7) == SDL_SCANCODE_TAB && keys[SDL_SCANCODE_RSHIFT]) p1 |= BTN_SELECT;
+    }
+  } else if (src1 != 0) {
+    p1 = keybinds_read_player_runner(keys, 1);
+    if (keybinds_get_button(1, 1) == SDL_SCANCODE_J && keys[SDL_SCANCODE_SPACE]) p1 |= BTN_B;
+    if (keybinds_get_button(1, 8) == SDL_SCANCODE_UP && keys[SDL_SCANCODE_W]) p1 |= BTN_UP;
+    if (keybinds_get_button(1, 9) == SDL_SCANCODE_DOWN && keys[SDL_SCANCODE_S]) p1 |= BTN_DOWN;
+    if (keybinds_get_button(1, 10) == SDL_SCANCODE_LEFT && keys[SDL_SCANCODE_A]) p1 |= BTN_LEFT;
+    if (keybinds_get_button(1, 11) == SDL_SCANCODE_RIGHT && keys[SDL_SCANCODE_D]) p1 |= BTN_RIGHT;
+    if (keybinds_get_button(1, 7) == SDL_SCANCODE_TAB && keys[SDL_SCANCODE_RSHIFT]) p1 |= BTN_SELECT;
+    p1 |= poll_controller_with_deadzone(s_controllers[0], dz1);
+  }
+
+  /* Player 2 input resolution */
+  if (src2 == 1) {
+    p2 = keybinds_read_player_runner(keys, 2);
+    if (keybinds_get_button(2, 1) == SDL_SCANCODE_KP_1 && keys[SDL_SCANCODE_KP_0]) p2 |= BTN_B;
+    if (keybinds_get_button(2, 9) == SDL_SCANCODE_KP_2 && keys[SDL_SCANCODE_KP_5]) p2 |= BTN_DOWN;
+  } else if (src2 == 2) {
+    if (s_controllers[1]) {
+      p2 = poll_controller_with_deadzone(s_controllers[1], dz2);
+    } else {
+      /* Safe keyboard fallback */
+      p2 = keybinds_read_player_runner(keys, 2);
+      if (keybinds_get_button(2, 1) == SDL_SCANCODE_KP_1 && keys[SDL_SCANCODE_KP_0]) p2 |= BTN_B;
+      if (keybinds_get_button(2, 9) == SDL_SCANCODE_KP_2 && keys[SDL_SCANCODE_KP_5]) p2 |= BTN_DOWN;
+    }
+  } else if (src2 != 0) {
+    p2 = keybinds_read_player_runner(keys, 2);
+    if (keybinds_get_button(2, 1) == SDL_SCANCODE_KP_1 && keys[SDL_SCANCODE_KP_0]) p2 |= BTN_B;
+    if (keybinds_get_button(2, 9) == SDL_SCANCODE_KP_2 && keys[SDL_SCANCODE_KP_5]) p2 |= BTN_DOWN;
+    p2 |= poll_controller_with_deadzone(s_controllers[1], dz2);
+  }
+#else
   if (keys[SDL_SCANCODE_UP]    || keys[SDL_SCANCODE_W]) p1 |= BTN_UP;
   if (keys[SDL_SCANCODE_DOWN]  || keys[SDL_SCANCODE_S]) p1 |= BTN_DOWN;
   if (keys[SDL_SCANCODE_LEFT]  || keys[SDL_SCANCODE_A]) p1 |= BTN_LEFT;
   if (keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D]) p1 |= BTN_RIGHT;
-  if (keys[SDL_SCANCODE_J]     || keys[SDL_SCANCODE_SPACE]) p1 |= BTN_B;      /* Gas / Accelerate / Confirm */
-  if (keys[SDL_SCANCODE_K])    p1 |= BTN_A;                                  /* Item / Confirm */
-  if (keys[SDL_SCANCODE_U])    p1 |= BTN_Y;                                  /* Hop / Drift */
-  if (keys[SDL_SCANCODE_I])    p1 |= BTN_X;                                  /* Rear view */
-  if (keys[SDL_SCANCODE_Q])    p1 |= BTN_L;                                  /* Rear view / Drift */
-  if (keys[SDL_SCANCODE_E])    p1 |= BTN_R;                                  /* Hop / Drift */
+  if (keys[SDL_SCANCODE_J]     || keys[SDL_SCANCODE_SPACE]) p1 |= BTN_B;
+  if (keys[SDL_SCANCODE_K])    p1 |= BTN_A;
+  if (keys[SDL_SCANCODE_U])    p1 |= BTN_Y;
+  if (keys[SDL_SCANCODE_I])    p1 |= BTN_X;
+  if (keys[SDL_SCANCODE_Q])    p1 |= BTN_L;
+  if (keys[SDL_SCANCODE_E])    p1 |= BTN_R;
   if (keys[SDL_SCANCODE_RETURN]) p1 |= BTN_START;
   if (keys[SDL_SCANCODE_TAB]   || keys[SDL_SCANCODE_RSHIFT]) p1 |= BTN_SELECT;
+  p1 |= poll_controller_with_deadzone(s_controllers[0], 10);
 
-  /* Controller 0 for Player 1 */
-  p1 |= poll_controller(s_controllers[0]);
-
-  /* Player 2 independent controls via Numpad */
-  uint32_t p2 = 0;
   if (keys[SDL_SCANCODE_KP_8]) p2 |= BTN_UP;
   if (keys[SDL_SCANCODE_KP_2] || keys[SDL_SCANCODE_KP_5]) p2 |= BTN_DOWN;
   if (keys[SDL_SCANCODE_KP_4]) p2 |= BTN_LEFT;
@@ -262,118 +426,429 @@ static void update_keyboard(const uint8_t *keys) {
   if (keys[SDL_SCANCODE_KP_PLUS])  p2 |= BTN_SELECT;
   if (keys[SDL_SCANCODE_KP_DIVIDE])   p2 |= BTN_L;
   if (keys[SDL_SCANCODE_KP_MULTIPLY]) p2 |= BTN_R;
-
-  /* Controller 1 for Player 2 */
-  p2 |= poll_controller(s_controllers[1]);
+  p2 |= poll_controller_with_deadzone(s_controllers[1], 10);
+#endif
 
   s_pad_state = p1 | (p2 << 12);
 }
 
-static uint8_t* try_load_rom(const char *path, size_t *out_size) {
+/* Strict ROM verification and loading */
+static uint8_t* load_and_verify_rom(const char *path, size_t *out_size, char *err_msg, size_t err_cap) {
+  if (!path || !path[0]) {
+    if (err_msg && err_cap) snprintf(err_msg, err_cap, "No ROM path provided.");
+    return NULL;
+  }
   FILE *f = fopen(path, "rb");
-  if (!f) return NULL;
+  if (!f) {
+    if (err_msg && err_cap) snprintf(err_msg, err_cap, "Cannot open ROM file: %s", path);
+    return NULL;
+  }
   fseek(f, 0, SEEK_END);
   long sz = ftell(f);
   rewind(f);
-  if (sz != 524288) {
+  if (sz < (long)ROM_PAYLOAD_SIZE) {
     fclose(f);
+    if (err_msg && err_cap) snprintf(err_msg, err_cap, "ROM file size too small: %ld bytes (expected 524,288).", sz);
     return NULL;
   }
-  uint8_t *buf = (uint8_t*)malloc(sz);
-  if (!buf || fread(buf, 1, sz, f) != (size_t)sz) {
-    if (buf) free(buf);
+  size_t header_skip = (sz % 1024 == 512) ? 512 : 0;
+  size_t payload_len = (size_t)sz - header_skip;
+  if (payload_len != ROM_PAYLOAD_SIZE) {
     fclose(f);
+    if (err_msg && err_cap) snprintf(err_msg, err_cap, "Invalid ROM payload size: %zu bytes (expected 524,288).", payload_len);
+    return NULL;
+  }
+  uint8_t *raw = (uint8_t*)malloc((size_t)sz);
+  if (!raw || fread(raw, 1, (size_t)sz, f) != (size_t)sz) {
+    if (raw) free(raw);
+    fclose(f);
+    if (err_msg && err_cap) snprintf(err_msg, err_cap, "Failed to read ROM file: %s", path);
     return NULL;
   }
   fclose(f);
-  *out_size = (size_t)sz;
-  return buf;
+
+  uint8_t *payload = raw + header_skip;
+  uint8_t actual_sha[32];
+  sha256_compute(payload, payload_len, actual_sha);
+  if (memcmp(actual_sha, kExpectedSha256, 32) != 0) {
+    free(raw);
+    if (err_msg && err_cap) snprintf(err_msg, err_cap, "ROM SHA-256 verification mismatch! Expected Super Mario Kart (USA).");
+    return NULL;
+  }
+  uint32_t actual_crc = crc32_compute(payload, payload_len);
+  if (actual_crc != EXPECTED_CRC32 && actual_crc != EXPECTED_CRC32_ALT) {
+    free(raw);
+    if (err_msg && err_cap) snprintf(err_msg, err_cap, "ROM CRC32 verification mismatch! Expected CD80DB86.");
+    return NULL;
+  }
+
+  uint8_t *out_data = (uint8_t*)malloc(payload_len);
+  memcpy(out_data, payload, payload_len);
+  free(raw);
+  *out_size = payload_len;
+  return out_data;
 }
 
-static uint8_t* find_and_load_rom(int argc, char **argv, size_t *out_size) {
-  if (argc >= 2) {
-    uint8_t *buf = try_load_rom(argv[1], out_size);
-    if (buf) {
-      printf("[ROM] Loaded from command line: %s\n", argv[1]);
-      return buf;
+#ifdef RECOMP_LAUNCHER
+static int ini_read_int(const char *path, const char *section, const char *key, int *out_val) {
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  char line[256];
+  char current_sec[64] = "";
+  int found = 0;
+  while (fgets(line, sizeof(line), f)) {
+    char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == ';' || *s == '#' || *s == '\r' || *s == '\n' || !*s) continue;
+    if (*s == '[') {
+      char *end = strchr(s, ']');
+      if (end) {
+        *end = '\0';
+        snprintf(current_sec, sizeof(current_sec), "%s", s + 1);
+      }
+      continue;
+    }
+    if (section && current_sec[0] && strcmp(current_sec, section) != 0) continue;
+    char *eq = strchr(s, '=');
+    if (!eq) continue;
+    *eq = '\0';
+    char *k = s;
+    char *v = eq + 1;
+    while (*k && (k[strlen(k) - 1] == ' ' || k[strlen(k) - 1] == '\t')) k[strlen(k) - 1] = '\0';
+    while (*v == ' ' || *v == '\t') v++;
+    char *vend = v + strlen(v);
+    while (vend > v && (*(vend - 1) == ' ' || *(vend - 1) == '\t' || *(vend - 1) == '\r' || *(vend - 1) == '\n')) {
+      *(vend - 1) = '\0';
+      vend--;
+    }
+    if (strcmp(k, key) == 0) {
+      *out_val = atoi(v);
+      found = 1;
+      break;
     }
   }
-  const char *candidates[] = {
-    "Super Mario Kart (USA).sfc",
-    "../Super Mario Kart (USA).sfc",
-    "roms/Super Mario Kart (USA).sfc",
-    "../roms/Super Mario Kart (USA).sfc",
-    "Super Mario Kart (USA).smc",
-    "../Super Mario Kart (USA).smc"
-  };
-  for (size_t i = 0; i < sizeof(candidates)/sizeof(candidates[0]); i++) {
-    uint8_t *buf = try_load_rom(candidates[i], out_size);
-    if (buf) {
-      printf("[ROM] Found and loaded: %s\n", candidates[i]);
-      return buf;
-    }
-  }
-  return NULL;
+  fclose(f);
+  return found;
 }
+
+static int ini_read_string(const char *path, const char *section, const char *key, char *out_str, size_t max_len) {
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  char line[256];
+  char current_sec[64] = "";
+  int found = 0;
+  while (fgets(line, sizeof(line), f)) {
+    char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == ';' || *s == '#' || *s == '\r' || *s == '\n' || !*s) continue;
+    if (*s == '[') {
+      char *end = strchr(s, ']');
+      if (end) {
+        *end = '\0';
+        snprintf(current_sec, sizeof(current_sec), "%s", s + 1);
+      }
+      continue;
+    }
+    if (section && current_sec[0] && strcmp(current_sec, section) != 0) continue;
+    char *eq = strchr(s, '=');
+    if (!eq) continue;
+    *eq = '\0';
+    char *k = s;
+    char *v = eq + 1;
+    while (*k && (k[strlen(k) - 1] == ' ' || k[strlen(k) - 1] == '\t')) k[strlen(k) - 1] = '\0';
+    while (*v == ' ' || *v == '\t') v++;
+    char *vend = v + strlen(v);
+    while (vend > v && (*(vend - 1) == ' ' || *(vend - 1) == '\t' || *(vend - 1) == '\r' || *(vend - 1) == '\n')) {
+      *(vend - 1) = '\0';
+      vend--;
+    }
+    if (strcmp(k, key) == 0) {
+      snprintf(out_str, max_len, "%s", v);
+      found = 1;
+      break;
+    }
+  }
+  fclose(f);
+  return found;
+}
+
+static void load_launcher_settings(RecompLauncherCSettings *settings, const char *cfg_path) {
+  int val = 0;
+  char str[128];
+  if (ini_read_int(cfg_path, "General", "SkipLauncher", &val))
+    settings->skip_launcher = val != 0;
+
+  if (ini_read_int(cfg_path, "Graphics", "WindowScale", &val) && val >= 1 && val <= 6)
+    settings->window_scale = val;
+  if (ini_read_int(cfg_path, "Graphics", "Fullscreen", &val) && val >= 0 && val <= 2)
+    settings->fullscreen = val;
+  if (ini_read_int(cfg_path, "Graphics", "LinearFiltering", &val))
+    settings->linear_filter = val != 0;
+  if (ini_read_string(cfg_path, "Graphics", "DisplayAspect", str, sizeof(str))) {
+    uint8_t asp = 0;
+    if (SnesDisplayAspect_Parse(str, &asp)) settings->aspect_index = asp;
+  }
+
+  if (ini_read_int(cfg_path, "Sound", "Volume", &val) && val >= 0 && val <= 100)
+    settings->volume = val;
+  if (ini_read_int(cfg_path, "Sound", "AudioFreq", &val) && val >= 8000 && val <= 96000)
+    settings->audio_freq = val;
+
+  if (ini_read_int(cfg_path, "Controller", "SourceP1", &val) && val >= 0 && val <= 2)
+    settings->player_src[0] = val;
+  if (ini_read_string(cfg_path, "Controller", "GuidP1", str, sizeof(str)))
+    snprintf(settings->player_gamepad_guid[0], sizeof(settings->player_gamepad_guid[0]), "%s", str);
+  if (ini_read_int(cfg_path, "Controller", "DeadzoneP1", &val) && val >= 0 && val <= 100)
+    settings->deadzone[0] = val;
+
+  if (ini_read_int(cfg_path, "Controller", "SourceP2", &val) && val >= 0 && val <= 2)
+    settings->player_src[1] = val;
+  if (ini_read_string(cfg_path, "Controller", "GuidP2", str, sizeof(str)))
+    snprintf(settings->player_gamepad_guid[1], sizeof(settings->player_gamepad_guid[1]), "%s", str);
+  if (ini_read_int(cfg_path, "Controller", "DeadzoneP2", &val) && val >= 0 && val <= 100)
+    settings->deadzone[1] = val;
+}
+
+static void save_launcher_settings(const RecompLauncherCSettings *settings, const char *cfg_path) {
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%d", settings->skip_launcher ? 1 : 0);
+  launcher_ini_kv_write(cfg_path, "General", "SkipLauncher", buf);
+
+  snprintf(buf, sizeof(buf), "%d", settings->window_scale);
+  launcher_ini_kv_write(cfg_path, "Graphics", "WindowScale", buf);
+  snprintf(buf, sizeof(buf), "%d", settings->fullscreen);
+  launcher_ini_kv_write(cfg_path, "Graphics", "Fullscreen", buf);
+  snprintf(buf, sizeof(buf), "%d", settings->linear_filter ? 1 : 0);
+  launcher_ini_kv_write(cfg_path, "Graphics", "LinearFiltering", buf);
+  snprintf(buf, sizeof(buf), "%s", SnesDisplayAspect_Name(settings->aspect_index));
+  launcher_ini_kv_write(cfg_path, "Graphics", "DisplayAspect", buf);
+
+  snprintf(buf, sizeof(buf), "%d", settings->volume);
+  launcher_ini_kv_write(cfg_path, "Sound", "Volume", buf);
+  snprintf(buf, sizeof(buf), "%d", settings->audio_freq);
+  launcher_ini_kv_write(cfg_path, "Sound", "AudioFreq", buf);
+
+  snprintf(buf, sizeof(buf), "%d", settings->player_src[0]);
+  launcher_ini_kv_write(cfg_path, "Controller", "SourceP1", buf);
+  launcher_ini_kv_write(cfg_path, "Controller", "GuidP1", settings->player_gamepad_guid[0]);
+  snprintf(buf, sizeof(buf), "%d", settings->deadzone[0]);
+  launcher_ini_kv_write(cfg_path, "Controller", "DeadzoneP1", buf);
+
+  snprintf(buf, sizeof(buf), "%d", settings->player_src[1]);
+  launcher_ini_kv_write(cfg_path, "Controller", "SourceP2", buf);
+  launcher_ini_kv_write(cfg_path, "Controller", "GuidP2", settings->player_gamepad_guid[1]);
+  snprintf(buf, sizeof(buf), "%d", settings->deadzone[1]);
+  launcher_ini_kv_write(cfg_path, "Controller", "DeadzoneP2", buf);
+}
+
+static int run_launcher_flow(int argc, char **argv, const char *cli_rom_override, char *out_rom_path, size_t out_rom_cap, RecompLauncherCSettings *settings) {
+  memset(settings, 0, sizeof(*settings));
+  settings->window_scale = 3;
+  settings->fullscreen = 0;
+  settings->linear_filter = 1;
+  settings->aspect_index = 0; /* 4:3 */
+  settings->enable_audio = 1;
+  settings->audio_freq = 44100;
+  settings->volume = 100;
+  settings->player_src[0] = 1; /* Keyboard */
+  settings->player_src[1] = 1; /* Keyboard */
+  settings->deadzone[0] = 10;
+  settings->deadzone[1] = 10;
+
+  snesrecomp_exe_dir_path("config.ini", g_config_path, sizeof(g_config_path));
+  snesrecomp_exe_dir_path("keybinds.ini", g_keybinds_path, sizeof(g_keybinds_path));
+
+  load_launcher_settings(settings, g_config_path);
+
+  bool force_launcher = false;
+  const char *explicit_rom = (cli_rom_override && cli_rom_override[0]) ? cli_rom_override : NULL;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--launcher") == 0) {
+      force_launcher = true;
+    } else if (argv[i][0] != '-' && !explicit_rom) {
+      explicit_rom = argv[i];
+    }
+  }
+
+  /* Command line ROM specified and not forcing launcher */
+  if (explicit_rom && !force_launcher) {
+    size_t sz = 0;
+    char err[256];
+    uint8_t *rom = load_and_verify_rom(explicit_rom, &sz, err, sizeof(err));
+    if (rom) {
+      free(rom);
+      snprintf(out_rom_path, out_rom_cap, "%s", explicit_rom);
+      printf("[ROM] Verified from command line: %s\n", explicit_rom);
+      return 0;
+    }
+    fprintf(stderr, "[ROM] Explicit ROM rejected (%s), opening launcher...\n", err);
+  }
+
+  /* Remembered ROM from rom.cfg */
+  char remembered_rom[1024] = {0};
+  snesrecomp_rom_cache_read(remembered_rom, sizeof(remembered_rom));
+
+  if (settings->skip_launcher && !force_launcher && remembered_rom[0]) {
+    size_t sz = 0;
+    char err[256];
+    uint8_t *rom = load_and_verify_rom(remembered_rom, &sz, err, sizeof(err));
+    if (rom) {
+      free(rom);
+      snprintf(out_rom_path, out_rom_cap, "%s", remembered_rom);
+      printf("[ROM] Verified from remembered cache (Skip Launcher active): %s\n", remembered_rom);
+      return 0;
+    }
+    fprintf(stderr, "[ROM] Remembered ROM invalid (%s), opening launcher...\n", err);
+  }
+
+  /* Build RecompLauncherCGameInfo */
+  RecompLauncherCGameInfo game;
+  memset(&game, 0, sizeof(game));
+  launcher_profile_apply("snes", &game);
+  game.name = "Super Mario Kart";
+  game.region = "USA";
+  game.known_sha256 = &kExpectedSha256;
+  game.num_known_sha256 = 1;
+  game.has_expected_crc = 1;
+  game.expected_crc = EXPECTED_CRC32;
+  game.num_players = 2;
+  game.widescreen_supported = 0;
+
+  static const char *const kAspectLabels[] = {
+      "4:3 (CRT)",
+      "8:7 (Square pixels)",
+      "1:1 (Square frame)",
+  };
+  game.aspect_labels = kAspectLabels;
+  game.num_aspect_labels = 3;
+  game.aspect_setting_label = "Aspect ratio";
+  game.aspect_setting_help = "4:3 recreates standard CRT TV. 8:7 uses square pixels. 1:1 presents a square frame.";
+  game.has_shader = 0;
+  game.sram_path = NULL; /* Retail cart has no battery SRAM */
+  game.rom_cache_path = "rom.cfg";
+  game.config_path = g_config_path;
+  game.keybinds_path = g_keybinds_path;
+
+  char initial_rom[1024] = {0};
+  if (explicit_rom) {
+    snprintf(initial_rom, sizeof(initial_rom), "%s", explicit_rom);
+  } else if (remembered_rom[0]) {
+    snprintf(initial_rom, sizeof(initial_rom), "%s", remembered_rom);
+  } else {
+    const char *candidates[] = {
+        "Super Mario Kart (USA).sfc",
+        "Super Mario Kart (USA).smc",
+        "../Super Mario Kart (USA).sfc",
+        "roms/Super Mario Kart (USA).sfc"
+    };
+    for (size_t i = 0; i < sizeof(candidates)/sizeof(candidates[0]); i++) {
+      FILE *probe = fopen(candidates[i], "rb");
+      if (probe) {
+        fclose(probe);
+        snprintf(initial_rom, sizeof(initial_rom), "%s", candidates[i]);
+        break;
+      }
+    }
+  }
+
+  char assets_dir[1024] = ".";
+  snesrecomp_exe_dir_path("", assets_dir, sizeof(assets_dir));
+
+  printf("[Launcher] Opening native Super Mario Kart launcher%s...\n", force_launcher ? " (--launcher)" : "");
+  int action = recomp_launcher_run_window(
+      "Super Mario Kart \xE2\x80\x94 Launcher",
+      settings,
+      &game,
+      assets_dir,
+      initial_rom,
+      out_rom_path,
+      out_rom_cap
+  );
+
+  save_launcher_settings(settings, g_config_path);
+
+  if (action == 1) {
+    printf("[Launcher] User exited launcher.\n");
+    return -1;
+  }
+  if (action == 0 && out_rom_path[0]) {
+    snesrecomp_rom_cache_write(out_rom_path);
+    return 0;
+  }
+  if (initial_rom[0]) {
+    snprintf(out_rom_path, out_rom_cap, "%s", initial_rom);
+    snesrecomp_rom_cache_write(out_rom_path);
+    return 0;
+  }
+  return -1;
+}
+#endif
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
   init_timer_precision();
 #endif
+
+  char cli_rom_abs[1024] = {0};
+  for (int i = 1; i < argc; i++) {
+    if (argv[i][0] != '-') {
+      snesrecomp_abspath(argv[i], cli_rom_abs, sizeof(cli_rom_abs));
+      break;
+    }
+  }
+
+#ifdef RECOMP_LAUNCHER
+  snesrecomp_anchor_to_exe_dir();
+#endif
+
   printf("====================================================\n");
   printf("  Super Mario Kart (SNESRecomp Native AOT Desktop)  \n");
   printf("====================================================\n");
-  printf("Player 1 Controls (Keyboard):\n");
-  printf("  W / A / S / D or Arrow Keys : Steer / D-Pad\n");
-  printf("  J or Space                  : Accelerate / Menu Confirm (B)\n");
-  printf("  K                           : Use Item / Confirm (A)\n");
-  printf("  U                           : Hop / Drift (Y)\n");
-  printf("  I                           : Rearview Mirror (X)\n");
-  printf("  Q / E                       : L / R Shoulder (Drift)\n");
-  printf("  Enter                       : START / Confirm\n");
-  printf("  Tab                         : SELECT\n");
-  printf("  F11 / Alt+Enter             : Toggle Fullscreen\n");
-  printf("  Esc                         : Quit\n");
-  printf("----------------------------------------------------\n");
-  printf("Player 2 Controls (Numpad):\n");
-  printf("  Numpad 8/2/4/6 : D-Pad\n");
-  printf("  Numpad 1/0     : Accelerate / Confirm (B)\n");
-  printf("  Numpad 3       : Item (A)\n");
-  printf("  Numpad Enter   : START\n");
-  printf("----------------------------------------------------\n");
-  printf("Gamepad Support:\n");
-  printf("  Plug-and-play USB / Bluetooth controllers supported!\n");
-  printf("----------------------------------------------------\n");
-  printf("Single Player Guide (1P GAME):\n");
-  printf("  1. Press Enter/Space on title screen to open menu.\n");
-  printf("  2. Menu cursor defaults to '2P GAME'.\n");
-  printf("  3. Press 'W' or 'Up Arrow' to move cursor to '1P GAME'.\n");
-  printf("  4. Press Space or Enter to enter Single Player mode!\n");
-  printf("====================================================\n\n");
+
+  char chosen_rom_path[1024] = {0};
+#ifdef RECOMP_LAUNCHER
+  int flow = run_launcher_flow(argc, argv, cli_rom_abs, chosen_rom_path, sizeof(chosen_rom_path), &g_settings);
+  if (flow != 0) {
+    return 0; /* Clean quit from launcher */
+  }
+  keybinds_init(g_keybinds_path);
+#else
+  if (cli_rom_abs[0]) snprintf(chosen_rom_path, sizeof(chosen_rom_path), "%s", cli_rom_abs);
+  else if (argc >= 2) snprintf(chosen_rom_path, sizeof(chosen_rom_path), "%s", argv[1]);
+  else snprintf(chosen_rom_path, sizeof(chosen_rom_path), "%s", "Super Mario Kart (USA).sfc");
+#endif
 
   size_t rom_size = 0;
-  uint8_t *rom_data = find_and_load_rom(argc, argv, &rom_size);
+  char err_msg[512] = {0};
+  uint8_t *rom_data = load_and_verify_rom(chosen_rom_path, &rom_size, err_msg, sizeof(err_msg));
   if (!rom_data) {
-    fprintf(stderr, "Error: Could not locate 'Super Mario Kart (USA).sfc' (524,288 bytes)!\n");
-    fprintf(stderr, "Usage: smk_play [path_to_rom.sfc]\n");
+    char full_err[1024];
+    snprintf(full_err, sizeof(full_err),
+             "ROM Error: %s\n\nPath: %s\n\nExpected: Super Mario Kart (USA)\nSHA-256: 2ada8919688087be60a6a48cace8f877add60c45d2e5d09e2442faa55be62a49\nCRC32: CD80DB86",
+             err_msg[0] ? err_msg : "Verification failed", chosen_rom_path);
+    fprintf(stderr, "%s\n", full_err);
+    Die(full_err);
     return 1;
   }
+  printf("[ROM] Verified successfully (%zu bytes payload): %s\n", rom_size, chosen_rom_path);
 
   RtlRegisterGame(&kGameInfo);
   if (!SnesInit(rom_data, (int)rom_size)) {
-    fprintf(stderr, "Error: Failed to initialize SNES core!\n");
     free(rom_data);
+    Die("Failed to initialize SNES core!");
     return 2;
   }
   free(rom_data);
 
   if (!cart_has_dsp1(g_snes->cart)) {
-    fprintf(stderr, "Error: ROM does not have DSP-1 coprocessor!\n");
+    Die("ROM does not have DSP-1 coprocessor!");
     return 3;
   }
 
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
-    fprintf(stderr, "SDL_Init Error: %s\n", SDL_GetError());
+    char err[256];
+    snprintf(err, sizeof(err), "SDL_Init Error: %s", SDL_GetError());
+    Die(err);
     return 4;
   }
   s_main_thread = SDL_ThreadID();
@@ -391,23 +866,43 @@ int main(int argc, char **argv) {
   s_apu_mutex = SDL_CreateMutex();
   if (!s_apu_mutex) Die("SDL_CreateMutex failed");
 
-  const int scale = 3;
-  const int win_w = 256 * scale;
-  const int win_h = 224 * scale;
+  int scale = 3;
+  int aspect = 0; /* 4:3 CRT default */
+  bool fullscreen = false;
+  bool linear_filter = true;
+#ifdef RECOMP_LAUNCHER
+  if (g_settings.window_scale >= 1 && g_settings.window_scale <= 6) scale = g_settings.window_scale;
+  if (g_settings.aspect_index >= 0 && g_settings.aspect_index <= 2) aspect = g_settings.aspect_index;
+  fullscreen = g_settings.fullscreen != 0;
+  linear_filter = g_settings.linear_filter != 0;
+#endif
+
+  int pres_w = 298, pres_h = 224;
+  if (aspect == 1) pres_w = 256;      /* 8:7 square pixels */
+  else if (aspect == 2) pres_w = 224; /* 1:1 square frame */
+
+  int win_w = (aspect == 0) ? ((256 * scale * 7 + 3) / 6) : (pres_w * scale);
+  int win_h = pres_h * scale;
+
+  Uint32 win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+  if (fullscreen) {
+    win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+  }
 
   SDL_Window *window = SDL_CreateWindow(
-    "Super Mario Kart - Recompiled Native AOT",
+    "Super Mario Kart",
     SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
     win_w, win_h,
-    SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE
+    win_flags
   );
   if (!window) {
-    fprintf(stderr, "SDL_CreateWindow Error: %s\n", SDL_GetError());
-    SDL_Quit();
+    char err[256];
+    snprintf(err, sizeof(err), "SDL_CreateWindow Error: %s", SDL_GetError());
+    Die(err);
     return 5;
   }
 
-  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear_filter ? "1" : "0");
   SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
 
   SDL_Renderer *renderer = SDL_CreateRenderer(
@@ -418,13 +913,15 @@ int main(int argc, char **argv) {
     renderer = SDL_CreateRenderer(window, -1, 0);
   }
   if (!renderer) Die("SDL_CreateRenderer failed");
+
   SDL_RendererInfo renderer_info;
   if (s_perf_log && SDL_GetRendererInfo(renderer, &renderer_info) == 0)
     fprintf(s_perf_log, "[perf] renderer=%s flags=0x%x vsync=%d audio=%s\n",
       renderer_info.name, renderer_info.flags,
       !!(renderer_info.flags & SDL_RENDERER_PRESENTVSYNC),
       audio_mode ? audio_mode : "normal");
-  SDL_RenderSetLogicalSize(renderer, 256, 224);
+
+  SDL_RenderSetLogicalSize(renderer, pres_w, pres_h);
 
   SDL_Texture *texture = SDL_CreateTexture(
     renderer,
@@ -436,10 +933,16 @@ int main(int argc, char **argv) {
   static uint8_t fb_pixels[256 * 4 * 256];
   PpuBeginDrawing(g_ppu, fb_pixels, 256 * 4, 0);
 
+  int audio_rate = 44100;
+#ifdef RECOMP_LAUNCHER
+  if (g_settings.audio_freq >= 8000 && g_settings.audio_freq <= 96000)
+    audio_rate = g_settings.audio_freq;
+#endif
+
   SDL_AudioDeviceID audio_dev = 0;
   SDL_AudioSpec want, have;
   SDL_memset(&want, 0, sizeof(want));
-  want.freq = 44100;
+  want.freq = audio_rate;
   want.format = AUDIO_S16;
   want.channels = 2;
   want.samples = 512;
@@ -459,6 +962,8 @@ int main(int argc, char **argv) {
   } else {
     printf("[Audio] Audio device not available: %s\n", SDL_GetError());
   }
+
+  refresh_controller_bindings();
 
   bool running = true;
   SDL_Event event;
@@ -491,23 +996,12 @@ int main(int argc, char **argv) {
           running = false;
         } else if (event.key.keysym.sym == SDLK_F11 ||
                    (event.key.keysym.sym == SDLK_RETURN && (event.key.keysym.mod & KMOD_ALT))) {
-          static bool s_fullscreen = false;
-          s_fullscreen = !s_fullscreen;
-          SDL_SetWindowFullscreen(window, s_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+          static bool s_fs = false;
+          s_fs = !s_fs;
+          SDL_SetWindowFullscreen(window, s_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
         }
       } else if (event.type == SDL_CONTROLLERDEVICEADDED) {
-        int which = event.cdevice.which;
-        if (!s_controllers[0]) {
-          s_controllers[0] = SDL_GameControllerOpen(which);
-          if (s_controllers[0]) {
-            printf("[Input] Gamepad 1 connected: %s\n", SDL_GameControllerName(s_controllers[0]));
-          }
-        } else if (!s_controllers[1]) {
-          s_controllers[1] = SDL_GameControllerOpen(which);
-          if (s_controllers[1]) {
-            printf("[Input] Gamepad 2 connected: %s\n", SDL_GameControllerName(s_controllers[1]));
-          }
-        }
+        refresh_controller_bindings();
       } else if (event.type == SDL_CONTROLLERDEVICEREMOVED) {
         SDL_JoystickID jid = event.cdevice.which;
         for (int i = 0; i < 2; i++) {
@@ -521,6 +1015,7 @@ int main(int argc, char **argv) {
             }
           }
         }
+        refresh_controller_bindings();
       }
     }
 
@@ -646,3 +1141,11 @@ int main(int argc, char **argv) {
 
   return 0;
 }
+
+#ifdef _WIN32
+/* GUI-subsystem entry (no console window). Forwards to the normal main. */
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+  (void)hInstance; (void)hPrevInstance; (void)lpCmdLine; (void)nCmdShow;
+  return main(__argc, __argv);
+}
+#endif

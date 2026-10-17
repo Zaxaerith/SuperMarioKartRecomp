@@ -1,0 +1,49 @@
+{
+  "name": "SuperMarioKartRecomp",
+  "version": "v0.1.0-preview",
+  "platform": "windows-x64",
+  "build_type": "Release",
+  "toolchain": "MinGW-w64 GCC 16.1.0",
+  "ui_framework": "recomp-ui (Dear ImGui)",
+  "game": {
+    "title": "Super Mario Kart",
+    "platform": "Super Nintendo Entertainment System (SNES)",
+    "region": "USA",
+    "supported_roms": [
+      {
+        "format": "Headerless (.sfc)",
+        "size_bytes": 524288,
+        "sha256": "2ada8919688087be60a6a48cace8f877add60c45d2e5d09e2442faa55be62a49",
+        "crc32": "CD80DB86"
+      },
+      {
+        "format": "Copier-Headered (.smc)",
+        "size_bytes": 524800,
+        "header_bytes": 512,
+        "payload_sha256": "2ada8919688087be60a6a48cace8f877add60c45d2e5d09e2442faa55be62a49",
+        "payload_crc32": "CD80DB86"
+      }
+    ]
+  },
+  "package_files": [
+    "SuperMarioKartRecomp.exe",
+    "SDL2.dll",
+    "assets/fonts/LatoLatin-Bold.ttf",
+    "assets/fonts/LatoLatin-Regular.ttf",
+    "assets/fonts/NotoSansSymbols2-Regular.ttf",
+    "assets/fonts/OpenMoji-black-glyf.ttf",
+    "assets/img/brand_mark.tga",
+    "assets/img/flags.png",
+    "assets/img/pad.tga",
+    "assets/img/verdict_bad.tga",
+    "assets/img/verdict_none.tga",
+    "assets/img/verdict_ok.tga",
+    "assets/img/verdict_warn.tga",
+    "config.ini",
+    "keybinds.ini",
+    "manifest.json",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ]
+}

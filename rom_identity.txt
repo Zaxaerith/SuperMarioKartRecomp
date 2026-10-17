@@ -1,0 +1,9 @@
+# Super Mario Kart (USA) ROM Identity
+display_name = Super Mario Kart
+rom_file = Super Mario Kart (USA).sfc
+expected_crc32 = CD80DB86
+expected_crc32_alt = C7880A64
+expected_sha256 = 2ada8919688087be60a6a48cace8f877add60c45d2e5d09e2442faa55be62a49
+mapping = LoROM
+region = USA
+game_id = smk
