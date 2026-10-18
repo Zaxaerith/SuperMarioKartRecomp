@@ -29,6 +29,7 @@ __pycache__/
 artifacts/
 .cache/
 rom.cfg
+RELEASE_NOTES.md
 SuperMarioKartRecomp-windows-x64-*/
 SuperMarioKartRecomp-windows-x64-*.zip
 
