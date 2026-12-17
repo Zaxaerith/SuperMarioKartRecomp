@@ -1,9 +1,21 @@
 # SuperMarioKartRecomp（超级马里奥赛车 静态重编译）
 
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen)](#源码编译)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)](#环境依赖)
-[![Language](https://img.shields.io/badge/language-C11%20%2F%20C%2B%2B17-orange)](#关于本项目静态重编译)
-[![License](https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-blue)](LICENSE)
+<p align="center"><img src="docs/media/banner.svg" alt="Super Mario Kart  Recomp" width="100%"></p>
+
+<p align="center">
+  <img alt="original: SNES" src="https://img.shields.io/badge/original-SNES-7664a7?style=flat-square">
+  <img alt="target: Windows / Linux" src="https://img.shields.io/badge/target-Windows%20%2F%20Linux-526d85?style=flat-square">
+  <img alt="published binary: Windows x64" src="https://img.shields.io/badge/published%20binary-Windows%20x64-0078D4?style=flat-square">
+  <a href="https://github.com/RetroPortingToolKit/snesrecomp"><img alt="framework: SNESRecomp" src="https://img.shields.io/badge/framework-SNESRecomp-526d85?style=flat-square"></a>
+  <a href="LICENSE"><img alt="project license: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/project%20license-PolyForm%20Noncommercial%201.0.0-506779?style=flat-square"></a>
+  <img alt="status: Preview" src="https://img.shields.io/badge/status-Preview-b38a42?style=flat-square">
+  <img alt="language: C11" src="https://img.shields.io/badge/language-C11-a46736?style=flat-square">
+  <a href="https://github.com/Zaxaerith/SuperMarioKartRecomp/releases"><img alt="Published release (including previews)" src="https://img.shields.io/github/v/release/Zaxaerith/SuperMarioKartRecomp?style=flat-square&amp;include_prereleases"></a>
+</p>
+<p align="center"><a href="https://github.com/Zaxaerith/SuperMarioKartRecomp/releases">下载与发行记录</a> · <a href="https://github.com/Zaxaerith/SuperMarioKartRecomp/issues">反馈问题</a> · <a href="LICENSE">许可证</a></p>
+<p align="center">非官方项目 · 自备合法获取的 ROM · 实际验证范围见下文</p>
+
+---
 
 基于 [snesrecomp](https://github.com/mstan/snesrecomp) 框架的 **《超级马里奥赛车》（Super Mario Kart，SNES USA）** 原生 C 静态重编译 PC 独立运行版本，集成了原生 `recomp-ui` 图形启动器。
 
